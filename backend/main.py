@@ -1,4 +1,5 @@
 import os
+import uuid
 import json
 from typing import List, Optional
 from typing_extensions import Annotated
@@ -9,69 +10,46 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
 from fastapi.middleware.cors import CORSMiddleware
 import psycopg
+from langchain_postgres import PostgresChatMessageHistory
 
 # Load environment variables
 load_dotenv()
 
-# --- 0. DATABASE SETUP ---
+# --- 0. DATABASE SETUP (handled by langchain-postgres) ---
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/langchain-manual")
-# Convert SQLAlchemy-style URL to psycopg-compatible (remove +psycopg suffix if present)
-PSYCOPG_URL = DB_URL.replace("postgresql+psycopg://", "postgresql://")
+TABLE_NAME = "chat_history"
 
-def init_db():
-    """Create the message_store table if it doesn't exist."""
-    with psycopg.connect(PSYCOPG_URL) as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS message_store (
-                    id SERIAL PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT NOW()
-                );
-                CREATE INDEX IF NOT EXISTS idx_message_store_session 
-                    ON message_store(session_id);
-            """)
-            conn.commit()
+SYSTEM_PROMPT = (
+    "You are a helpful AI assistant with persistent memory. "
+    "You CAN remember previous messages in this conversation. "
+    "The messages before the current one are your conversation history - use them to answer follow-up questions. "
+    "Use tools when necessary to provide accurate info."
+)
 
-def save_message(session_id: str, role: str, content: str):
-    """Save a single message to the database."""
-    with psycopg.connect(PSYCOPG_URL) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO message_store (session_id, role, content) VALUES (%s, %s, %s)",
-                (session_id, role, content)
-            )
-            conn.commit()
+# Create the chat_history table automatically on startup
+PostgresChatMessageHistory.create_tables(psycopg.connect(DB_URL), TABLE_NAME)
+print("[OK] Database connected & chat_history table ready!")
 
-def get_messages(session_id: str) -> List[dict]:
-    """Retrieve all messages for a session from the database."""
-    with psycopg.connect(PSYCOPG_URL) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT role, content FROM message_store WHERE session_id = %s ORDER BY id ASC",
-                (session_id,)
-            )
-            rows = cur.fetchall()
-            return [{"role": row[0], "content": row[1]} for row in rows]
 
-def convert_to_langchain_messages(messages: List[dict]) -> List[BaseMessage]:
-    """Convert DB messages to LangChain message objects."""
-    lc_messages = []
-    for msg in messages:
-        if msg["role"] == "system":
-            lc_messages.append(SystemMessage(content=msg["content"]))
-        elif msg["role"] == "user":
-            lc_messages.append(HumanMessage(content=msg["content"]))
-        elif msg["role"] == "assistant":
-            lc_messages.append(AIMessage(content=msg["content"]))
-    return lc_messages
+def to_uuid(session_id: str) -> str:
+    """Convert any string session_id to a deterministic UUID."""
+    try:
+        uuid.UUID(session_id)
+        return session_id  # Already a valid UUID
+    except ValueError:
+        return str(uuid.uuid5(uuid.NAMESPACE_DNS, session_id))
 
-# Initialize the DB on startup
-init_db()
-print("[OK] Database connected & message_store table ready!")
+
+def get_session_history(session_id: str) -> PostgresChatMessageHistory:
+    """Get a PostgresChatMessageHistory instance for the given session."""
+    conn = psycopg.connect(DB_URL)
+    return PostgresChatMessageHistory(
+        TABLE_NAME,
+        to_uuid(session_id),
+        sync_connection=conn,
+    )
+
 
 # --- 1. TOOLS DEFINITION ---
 
@@ -183,31 +161,24 @@ class ChatRequest(BaseModel):
 @app.post("/chat")
 async def chat_endpoint(request: ChatRequest):
     try:
-        # 1. Get existing history from DB
-        db_messages = get_messages(request.session_id)
+        # 1. Get history manager for this session
+        history = get_session_history(request.session_id)
 
-        # 2. If new session, save system message first
-        if len(db_messages) == 0:
-            save_message(request.session_id, "system",
-                         "You are a helpful AI assistant with persistent memory. "
-                         "You CAN remember previous messages in this conversation. "
-                         "The messages before the current one are your conversation history - use them to answer follow-up questions. "
-                         "Use tools when necessary to provide accurate info.")
+        # 2. If new session, add system message
+        if len(history.messages) == 0:
+            history.add_message(SystemMessage(content=SYSTEM_PROMPT))
         
-        # 3. Save user message to DB
-        save_message(request.session_id, "user", request.message)
+        # 3. Add user message (auto-persisted to DB)
+        history.add_user_message(request.message)
 
-        # 4. Reload full history (now includes the new user message)
-        db_messages = get_messages(request.session_id)
+        # 4. Get all messages as LangChain objects (already converted!)
+        lc_messages = history.messages
 
-        # 5. Convert to LangChain message objects
-        lc_messages = convert_to_langchain_messages(db_messages)
-
-        # 6. Run Agent Loop
+        # 5. Run Agent Loop
         final_content = await run_agent_loop(lc_messages)
         
-        # 7. Save assistant response to DB
-        save_message(request.session_id, "assistant", final_content)
+        # 6. Save assistant response (auto-persisted to DB)
+        history.add_ai_message(final_content)
         
         return {"response": final_content}
     
@@ -221,9 +192,13 @@ async def chat_endpoint(request: ChatRequest):
 async def get_history(session_id: str):
     """Fetch chat history for a session (excludes system messages from UI)."""
     try:
-        db_messages = get_messages(session_id)
+        history = get_session_history(session_id)
         # Filter out system messages for the frontend
-        ui_messages = [m for m in db_messages if m["role"] != "system"]
+        ui_messages = [
+            {"role": "user" if isinstance(m, HumanMessage) else "assistant", "content": m.content}
+            for m in history.messages
+            if not isinstance(m, SystemMessage)
+        ]
         return {"history": ui_messages}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
