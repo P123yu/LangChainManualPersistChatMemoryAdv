@@ -11,6 +11,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from fastapi.middleware.cors import CORSMiddleware
 import psycopg
 from langchain_postgres import PostgresChatMessageHistory
+from langchain.tools import tool
 
 # Load environment variables
 load_dotenv()
@@ -53,6 +54,7 @@ def get_session_history(session_id: str) -> PostgresChatMessageHistory:
 
 # --- 1. TOOLS DEFINITION ---
 
+@tool
 def get_weather(city: str) -> str:
     """Get current weather for a specific city. Input should be a city name."""
     weather_data = {
@@ -63,6 +65,7 @@ def get_weather(city: str) -> str:
     }
     return weather_data.get(city.lower(), f"Weather data for {city} is currently unavailable.")
 
+@tool
 def get_balance(user_id: str) -> str:
     """Fetch the account balance for a user. Input should be a numeric user ID (e.g., '123')."""
     balances = {
@@ -72,37 +75,11 @@ def get_balance(user_id: str) -> str:
     }
     return balances.get(user_id, "User ID not found in system.")
 
-# Tool metadata for LangChain
-tools_metadata = [
-    {
-        "name": "get_weather",
-        "description": "Get current weather for a specific city. Input should be a city name.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "city": {"type": "string"}
-            },
-            "required": ["city"]
-        }
-    },
-    {
-        "name": "get_balance",
-        "description": "Fetch the account balance for a user. Input should be a numeric user ID (e.g., '123').",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "user_id": {"type": "string"}
-            },
-            "required": ["user_id"]
-        }
-    }
-]
+# Define the list of tools
+tools = [get_weather, get_balance]
 
-# Map names to functions
-available_tools = {
-    "get_weather": get_weather,
-    "get_balance": get_balance
-}
+# Map names to tools for the agent loop
+available_tools = {t.name: t for t in tools}
 
 # --- 2. AGENT LOGIC ---
 
@@ -111,7 +88,7 @@ llm = ChatOpenAI(
     openai_api_key=os.getenv("GEMINI_API_KEY"),
     base_url=os.getenv("GEMINI_BASE_URL"),
     temperature=0
-).bind_tools(tools_metadata)
+).bind_tools(tools)
 
 async def run_agent_loop(messages: List[BaseMessage]):
     current_messages = list(messages)
@@ -128,8 +105,9 @@ async def run_agent_loop(messages: List[BaseMessage]):
             tool_args = tool_call["args"]
             
             if tool_name in available_tools:
-                tool_func = available_tools[tool_name]
-                tool_result = tool_func(**tool_args)
+                tool_to_run = available_tools[tool_name]
+                # LangChain tools can be invoked with the dictionary of arguments
+                tool_result = tool_to_run.invoke(tool_args)
                 current_messages.append(ToolMessage(
                     tool_call_id=tool_call["id"],
                     content=str(tool_result)
